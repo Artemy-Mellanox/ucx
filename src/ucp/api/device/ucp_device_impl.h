@@ -107,17 +107,186 @@ UCS_F_DEVICE void ucp_device_request_init(uct_device_ep_t *device_ep,
     })
 
 
-#define UCP_DEVICE_GET_LANE(_handle, _channel_id, _lane, _uct_channel_id) \
-    _lane           = _channel_id % _handle->num_lanes; \
-    _uct_channel_id = _channel_id / _handle->num_lanes;
-
-
 #define UCP_DEVICE_GET_ELEM(_handle, _index) \
     static_cast<ucs_typeof(_handle->mem_elements[0])*>(UCS_PTR_BYTE_OFFSET( \
             _handle->mem_elements, \
             (sizeof(_handle->mem_elements[0]) + \
              (sizeof(_handle->mem_elements[0].tl[0]) * _handle->num_lanes)) * \
                     _index))
+
+
+/**
+ * State of the lane lookup of a channel, passed from
+ * ucp_device_lane_acquire() to ucp_device_lane_validate().
+ */
+typedef struct {
+    ucp_device_ep_t *dev_ep; /* Device endpoint of the element, NULL if none */
+    unsigned        idx;     /* Entry of the channel in the device endpoint */
+    uint64_t        entry;   /* Value of the entry the lane was taken from */
+} ucp_device_lane_snapshot_t;
+
+
+#ifdef __NVCC__
+
+/**
+ * Get the device endpoint of a remote memory list element, which is NULL if the
+ * channel id selects the lane. The device endpoints follow the last element.
+ */
+UCS_F_DEVICE ucp_device_ep_t *
+ucp_device_get_dev_ep(const ucp_device_remote_mem_list_h mem_list_h,
+                      unsigned index)
+{
+    ucp_device_ep_t *const *dev_eps = reinterpret_cast<ucp_device_ep_t *const*>(
+            UCP_DEVICE_GET_ELEM(mem_list_h, mem_list_h->length));
+
+    return dev_eps[index];
+}
+
+
+/**
+ * Get the lane of a channel after moving the channel to the lane which the host
+ * requested, if any. The thread which finds a request executes the move:
+ * 1. Mark the entry as moving. A thread which finds the mark waits for the end
+ *    of the move, because ucp_device_lane_validate() tells that an operation
+ *    could have been posted after step 2 by the change of the entry.
+ * 2. Flush the channel on the old lane, which completes every operation which
+ *    was posted on it before the flush.
+ * 3. Store the new lane in the entry, so the channel can be used on it.
+ *
+ * @return UCS_OK, or the error of the flush, which keeps the old lane.
+ */
+UCS_F_DEVICE ucs_status_t ucp_device_ep_get_lane(
+        const ucp_device_remote_mem_list_h mem_list_h, unsigned index,
+        unsigned uct_channel_id, ucp_device_lane_snapshot_t &snapshot,
+        unsigned &lane)
+{
+    uint64_t *entry_p = &snapshot.dev_ep->entry[snapshot.idx];
+    uint64_t *req_p   = &snapshot.dev_ep->req[snapshot.idx];
+    uint64_t entry;
+    ucs_status_t status;
+
+    for (;;) {
+        entry = ucs_device_atomic64_read(entry_p);
+        if (entry & UCP_DEVICE_EP_ENTRY_DRAINING) {
+            continue;
+        }
+
+        lane = entry;
+        if (ucs_device_atomic64_read(req_p) == lane) {
+            snapshot.entry = entry;
+            return UCS_OK;
+        }
+
+        if (atomicCAS(reinterpret_cast<unsigned long long*>(entry_p), entry,
+                      entry | UCP_DEVICE_EP_ENTRY_DRAINING) != entry) {
+            continue;
+        }
+
+        /* Order the mark before the reservation of the flush operation, which
+         * is checked by ucp_device_lane_validate() */
+        __threadfence();
+        status = uct_device_ep_flush<UCS_DEVICE_LEVEL_THREAD>(
+                UCP_DEVICE_GET_ELEM(mem_list_h, index)->tl[lane].ep,
+                uct_channel_id, UCT_DEVICE_FLAG_NODELAY);
+        if (status == UCS_OK) {
+            lane = ucs_device_atomic64_read(req_p);
+        }
+
+        snapshot.entry = lane;
+        ucs_device_atomic64_write(entry_p, lane);
+        return status;
+    }
+}
+
+#endif /* __NVCC__ */
+
+
+/**
+ * Get the lane and the UCT channel of a channel of a remote memory list
+ * element. If the element has a device endpoint, the lane is taken from it,
+ * otherwise it is selected by the channel id. A device endpoint is supported
+ * at the thread level only.
+ *
+ * @tparam      level          Level of cooperation of the transfer.
+ * @param [in]  mem_list_h     Remote memory descriptor list handle to use.
+ * @param [in]  index          Index of the element in the descriptor list.
+ * @param [in]  channel_id     Channel ID to use for the transfer.
+ * @param [out] lane           Lane to use for the transfer.
+ * @param [out] uct_channel_id Channel ID to use on the lane.
+ * @param [out] snapshot       State to pass to ucp_device_lane_validate().
+ *
+ * @return UCS_OK or an error code as defined by @ref ucs_status_t
+ */
+template<ucs_device_level_t level>
+UCS_F_DEVICE ucs_status_t ucp_device_lane_acquire(
+        const ucp_device_remote_mem_list_h mem_list_h, unsigned index,
+        unsigned channel_id, unsigned &lane, unsigned &uct_channel_id,
+        ucp_device_lane_snapshot_t &snapshot)
+{
+    ucs_status_t status;
+
+    snapshot.dev_ep = nullptr;
+    status          = ucp_device_check_params(mem_list_h, index);
+    if (status != UCS_OK) {
+        return status;
+    }
+
+#ifdef __NVCC__
+    snapshot.dev_ep = ucp_device_get_dev_ep(mem_list_h, index);
+    if (snapshot.dev_ep != nullptr) {
+        if (level != UCS_DEVICE_LEVEL_THREAD) {
+            ucs_device_error("device endpoint is supported at the thread level "
+                             "only");
+            return UCS_ERR_UNSUPPORTED;
+        }
+
+        snapshot.idx   = channel_id & (UCP_DEVICE_EP_NUM_CHANNELS - 1);
+        uct_channel_id = snapshot.idx / mem_list_h->num_lanes;
+        return ucp_device_ep_get_lane(mem_list_h, index, uct_channel_id,
+                                      snapshot, lane);
+    }
+#endif
+
+    lane           = channel_id % mem_list_h->num_lanes;
+    uct_channel_id = channel_id / mem_list_h->num_lanes;
+    return UCS_OK;
+}
+
+
+/**
+ * Check that a channel did not move, or start to move, while an operation was
+ * posted on its lane. If it did, the operation could have been posted after the
+ * flush of the move, so the lane is flushed here, before the call returns. The
+ * status of this flush is not reported.
+ *
+ * @param [in]  mem_list_h     Remote memory descriptor list handle used.
+ * @param [in]  index          Index of the element in the descriptor list.
+ * @param [in]  lane           Lane used by the operation.
+ * @param [in]  uct_channel_id Channel ID used on the lane.
+ * @param [in]  snapshot       State set by ucp_device_lane_acquire().
+ * @param [in]  status         Status of the posted operation.
+ */
+UCS_F_DEVICE void ucp_device_lane_validate(
+        const ucp_device_remote_mem_list_h mem_list_h, unsigned index,
+        unsigned lane, unsigned uct_channel_id,
+        const ucp_device_lane_snapshot_t &snapshot, ucs_status_t status)
+{
+#ifdef __NVCC__
+    if ((snapshot.dev_ep == nullptr) ||
+        ((status != UCS_OK) && (status != UCS_INPROGRESS))) {
+        return;
+    }
+
+    /* Order the reservation of the operation before the check of the entry */
+    __threadfence();
+    if (ucs_device_atomic64_read(&snapshot.dev_ep->entry[snapshot.idx]) !=
+        snapshot.entry) {
+        uct_device_ep_flush<UCS_DEVICE_LEVEL_THREAD>(
+                UCP_DEVICE_GET_ELEM(mem_list_h, index)->tl[lane].ep,
+                uct_channel_id, UCT_DEVICE_FLAG_NODELAY);
+    }
+#endif
+}
 
 
 UCS_F_DEVICE ucs_status_t ucp_device_prepare_send_remote(
@@ -223,6 +392,7 @@ ucp_device_put(const ucp_device_local_mem_list_h src_mem_list_h,
 {
     unsigned uct_channel_id;
     unsigned lane;
+    ucp_device_lane_snapshot_t snapshot;
     const void *address;
     const uct_device_mem_elem_t *uct_elem;
     const uct_device_mem_elem_t *src_uct_elem;
@@ -231,7 +401,12 @@ ucp_device_put(const ucp_device_local_mem_list_h src_mem_list_h,
     uct_device_ep_t *device_ep;
     ucs_status_t status;
 
-    UCP_DEVICE_GET_LANE(dst_mem_list_h, channel_id, lane, uct_channel_id);
+    status = ucp_device_lane_acquire<level>(dst_mem_list_h, dst_mem_list_index,
+                                            channel_id, lane, uct_channel_id,
+                                            snapshot);
+    if (status != UCS_OK) {
+        return status;
+    }
 
     status = ucp_device_prepare_send(src_mem_list_h, src_mem_list_index,
                                      dst_mem_list_h, dst_mem_list_index,
@@ -241,11 +416,14 @@ ucp_device_put(const ucp_device_local_mem_list_h src_mem_list_h,
         return status;
     }
 
-    return UCP_DEVICE_SEND_BLOCKING(level, uct_device_ep_put, device_ep, req,
-                                    src_uct_elem, uct_elem,
-                                    UCS_PTR_BYTE_OFFSET(address, src_offset),
-                                    remote_address + dst_offset, length,
-                                    uct_channel_id, flags, comp);
+    status = UCP_DEVICE_SEND_BLOCKING(level, uct_device_ep_put, device_ep, req,
+                                      src_uct_elem, uct_elem,
+                                      UCS_PTR_BYTE_OFFSET(address, src_offset),
+                                      remote_address + dst_offset, length,
+                                      uct_channel_id, flags, comp);
+    ucp_device_lane_validate(dst_mem_list_h, dst_mem_list_index, lane,
+                             uct_channel_id, snapshot, status);
+    return status;
 }
 
 
@@ -289,13 +467,19 @@ UCS_F_DEVICE ucs_status_t ucp_device_counter_inc(
 {
     unsigned uct_channel_id;
     unsigned lane;
+    ucp_device_lane_snapshot_t snapshot;
     uint64_t remote_address;
     const uct_device_mem_elem_t *uct_elem;
     uct_device_completion_t *comp;
     uct_device_ep_t *device_ep;
     ucs_status_t status;
 
-    UCP_DEVICE_GET_LANE(mem_list_h, channel_id, lane, uct_channel_id);
+    status = ucp_device_lane_acquire<level>(mem_list_h, mem_list_index,
+                                            channel_id, lane, uct_channel_id,
+                                            snapshot);
+    if (status != UCS_OK) {
+        return status;
+    }
 
     status = ucp_device_prepare_send_remote(mem_list_h, mem_list_index,
                                             remote_address, lane, req,
@@ -304,10 +488,13 @@ UCS_F_DEVICE ucs_status_t ucp_device_counter_inc(
         return status;
     }
 
-    return UCP_DEVICE_SEND_BLOCKING(level, uct_device_ep_atomic_add, device_ep,
-                                    req, uct_elem, inc_value,
-                                    remote_address + offset, uct_channel_id,
-                                    flags, comp);
+    status = UCP_DEVICE_SEND_BLOCKING(level, uct_device_ep_atomic_add,
+                                      device_ep, req, uct_elem, inc_value,
+                                      remote_address + offset, uct_channel_id,
+                                      flags, comp);
+    ucp_device_lane_validate(mem_list_h, mem_list_index, lane, uct_channel_id,
+                             snapshot, status);
+    return status;
 }
 
 
@@ -409,9 +596,8 @@ ucp_device_flush(const ucp_device_remote_mem_list_h mem_list_h,
                  unsigned channel_id, uint64_t flags)
 {
     unsigned uct_channel_id, index, lane;
+    ucp_device_lane_snapshot_t snapshot;
     ucs_status_t status;
-
-    UCP_DEVICE_GET_LANE(mem_list_h, channel_id, lane, uct_channel_id);
 
     status = ucp_device_check_params(mem_list_h, 0);
     if (status != UCS_OK) {
@@ -419,6 +605,12 @@ ucp_device_flush(const ucp_device_remote_mem_list_h mem_list_h,
     }
 
     for (index = 0; index < mem_list_h->length; index++) {
+        status = ucp_device_lane_acquire<level>(mem_list_h, index, channel_id,
+                                                lane, uct_channel_id, snapshot);
+        if (status != UCS_OK) {
+            return status;
+        }
+
         const auto mem_element    = UCP_DEVICE_GET_ELEM(mem_list_h, index);
         uct_device_ep_h device_ep = mem_element->tl[lane].ep;
 

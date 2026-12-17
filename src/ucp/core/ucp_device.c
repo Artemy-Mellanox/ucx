@@ -15,6 +15,7 @@
 #include <ucp/dt/dt_contig.h>
 #include <ucp/api/device/ucp_host.h>
 #include <ucp/api/device/ucp_device_types.h>
+#include <ucs/datastruct/string_buffer.h>
 #include <ucs/type/param.h>
 #include <ucp/wireup/wireup_ep.h>
 #include <uct/api/v2/uct_v2.h>
@@ -525,6 +526,253 @@ static int ucp_device_ep_check_lanes(const ucp_device_mem_list_elem_t *elem,
     return 1;
 }
 
+/* Maximal number of lanes of a device endpoint */
+#define UCP_DEVICE_EP_MAX_LANES 8
+
+/* Step between the channels which are moved first. It is odd, so it visits
+ * every channel, and about 0.6 of the number of channels, so the channels
+ * which are moved are spread evenly. */
+#define UCP_DEVICE_EP_SPREAD_STEP 39
+
+/* Host state of the device endpoint of an endpoint */
+typedef struct ucp_device_ep_ctx {
+    ucp_device_ep_t        *dev;       /* Channel to lane table on GPU memory */
+    uct_allocated_memory_t mem;        /* Memory of the table */
+    ucs_memory_type_t      mem_type;   /* Memory type of the table */
+    ucs_sys_device_t       sys_dev;    /* GPU of the table */
+    unsigned               num_lanes;  /* Number of lanes of the table */
+    ucp_rsc_index_t        tl_id[UCP_DEVICE_EP_MAX_LANES]; /* Lane resources */
+    /* Bandwidth of the path of each lane, as a share of its estimate */
+    double                 share[UCP_DEVICE_EP_MAX_LANES];
+    /* Lane requested for each channel, as written to the table */
+    uint64_t               req[UCP_DEVICE_EP_NUM_CHANNELS];
+} ucp_device_ep_ctx_t;
+
+/* Get the device endpoint of an endpoint, create it if the endpoint does not
+ * have one. Returns NULL if the channel id selects the lane: the channels are
+ * not moved, the number of lanes is not 2..UCP_DEVICE_EP_MAX_LANES, the
+ * endpoint has a device endpoint for other lanes, or it cannot be created. */
+static ucp_device_ep_t *
+ucp_device_ep_get(ucp_ep_h ep, const ucp_tl_bitmap_t *tl_bitmap,
+                  size_t num_lanes, ucs_memory_type_t mem_type,
+                  ucs_sys_device_t sys_dev)
+{
+    ucp_worker_h worker  = ep->worker;
+    ucp_device_ep_t *dev = NULL;
+    ucp_device_ep_ctx_t *ctx;
+    ucp_device_ep_t table;
+    ucp_rsc_index_t tl_id;
+    ucs_status_t status;
+    unsigned i;
+
+    UCS_STATIC_ASSERT(ucs_is_pow2(UCP_DEVICE_EP_NUM_CHANNELS));
+    UCS_STATIC_ASSERT(UCP_DEVICE_EP_SPREAD_STEP & 1);
+
+    if (!worker->context->config.ext.device_lb || (num_lanes < 2) ||
+        (num_lanes > UCP_DEVICE_EP_MAX_LANES)) {
+        return NULL;
+    }
+
+    UCS_ASYNC_BLOCK(&worker->async);
+
+    ctx = ep->ext->device_ep;
+    if (ctx != NULL) {
+        if ((ctx->sys_dev == sys_dev) && (ctx->num_lanes == num_lanes)) {
+            dev = ctx->dev;
+        }
+        goto out;
+    }
+
+    ctx = ucs_calloc(1, sizeof(*ctx), "ucp_device_ep_ctx");
+    if (ctx == NULL) {
+        ucs_warn("ep %p: failed to allocate device endpoint", ep);
+        goto out;
+    }
+
+    ctx->mem_type  = mem_type;
+    ctx->sys_dev   = sys_dev;
+    ctx->num_lanes = num_lanes;
+    i              = 0;
+    UCP_TL_BITMAP_FOR_EACH_BIT(tl_id, tl_bitmap) {
+        ctx->tl_id[i] = tl_id;
+        ctx->share[i] = 1.0;
+        ++i;
+    }
+
+    ucs_assert(i == num_lanes);
+    for (i = 0; i < UCP_DEVICE_EP_NUM_CHANNELS; ++i) {
+        ctx->req[i]    = i % num_lanes;
+        table.entry[i] = ctx->req[i];
+        table.req[i]   = ctx->req[i];
+    }
+
+    status = ucp_device_mem_list_export_handle(worker, &table, sizeof(table),
+                                               mem_type, sys_dev, &ctx->mem,
+                                               "ucp_device_ep_t");
+    if (status != UCS_OK) {
+        ucs_free(ctx);
+        goto out;
+    }
+
+    ctx->dev           = ctx->mem.address;
+    ep->ext->device_ep = ctx;
+    dev                = ctx->dev;
+
+out:
+    UCS_ASYNC_UNBLOCK(&worker->async);
+    return dev;
+}
+
+void ucp_device_ep_cleanup(ucp_ep_h ep)
+{
+    ucp_device_ep_ctx_t *ctx = ep->ext->device_ep;
+
+    if (ctx == NULL) {
+        return;
+    }
+
+    uct_mem_free(&ctx->mem);
+    ucs_free(ctx);
+    ep->ext->device_ep = NULL;
+}
+
+/* Set the share of the bandwidth of the paths which are on the same local
+ * device and to the same remote memory domain as the path of an endpoint lane.
+ * A path of the host lane is used instead of the path of the device lane, which
+ * has no estimate of its bandwidth. */
+void ucp_device_ep_set_bandwidth(ucp_ep_h ep, ucp_lane_index_t lane,
+                                 double bandwidth, double path_bandwidth)
+{
+    ucp_device_ep_ctx_t *ctx       = ep->ext->device_ep;
+    ucp_context_h context          = ep->worker->context;
+    const ucp_ep_config_key_t *key = &ucp_ep_config(ep)->key;
+    ucp_lane_index_t dev_lane;
+    double share;
+    unsigned i;
+
+    share = (bandwidth < path_bandwidth) ? (bandwidth / path_bandwidth) : 1.0;
+    for (i = 0; i < ctx->num_lanes; ++i) {
+        dev_lane = ucp_device_ep_find_lane(ep, ctx->tl_id[i]);
+        if ((dev_lane != UCP_NULL_LANE) &&
+            (context->tl_rscs[key->lanes[dev_lane].rsc_index].dev_index ==
+             context->tl_rscs[key->lanes[lane].rsc_index].dev_index) &&
+            (key->lanes[dev_lane].dst_md_index ==
+             key->lanes[lane].dst_md_index)) {
+            ctx->share[i] = share;
+        }
+    }
+}
+
+/* Get the number of channels of each lane, in proportion to the shares of the
+ * lanes, rounded by the largest remainder method. Returns 0 if no lane has
+ * bandwidth. */
+static int
+ucp_device_ep_calc_targets(const ucp_device_ep_ctx_t *ctx, int *targets)
+{
+    double frac[UCP_DEVICE_EP_MAX_LANES];
+    double total = 0;
+    int assigned = 0;
+    unsigned i, best;
+
+    for (i = 0; i < ctx->num_lanes; ++i) {
+        total += ctx->share[i];
+    }
+
+    if (total <= 0) {
+        return 0;
+    }
+
+    for (i = 0; i < ctx->num_lanes; ++i) {
+        frac[i]    = (ctx->share[i] / total) * UCP_DEVICE_EP_NUM_CHANNELS;
+        targets[i] = (int)frac[i];
+        frac[i]   -= targets[i];
+        assigned  += targets[i];
+    }
+
+    while (assigned < UCP_DEVICE_EP_NUM_CHANNELS) {
+        best = 0;
+        for (i = 1; i < ctx->num_lanes; ++i) {
+            if (frac[i] > frac[best]) {
+                best = i;
+            }
+        }
+
+        ++targets[best];
+        frac[best] = -1.0;
+        ++assigned;
+    }
+
+    return 1;
+}
+
+/* Move channels from the lanes which have more channels than their share to
+ * the lanes which have fewer, and send the new requests to the table. */
+void ucp_device_ep_rebalance(ucp_ep_h ep)
+{
+    ucp_device_ep_ctx_t *ctx = ep->ext->device_ep;
+    int counts[UCP_DEVICE_EP_MAX_LANES] = {};
+    int targets[UCP_DEVICE_EP_MAX_LANES];
+    unsigned moved = 0;
+    ucs_string_buffer_t strb;
+    unsigned i, j, idx, lane, dst;
+    int deficit;
+
+    if (!ucp_device_ep_calc_targets(ctx, targets)) {
+        return;
+    }
+
+    for (idx = 0; idx < UCP_DEVICE_EP_NUM_CHANNELS; ++idx) {
+        ++counts[ctx->req[idx]];
+    }
+
+    for (i = 0; i < UCP_DEVICE_EP_NUM_CHANNELS; ++i) {
+        idx  = (i * UCP_DEVICE_EP_SPREAD_STEP) % UCP_DEVICE_EP_NUM_CHANNELS;
+        lane = ctx->req[idx];
+        if (counts[lane] <= targets[lane]) {
+            continue;
+        }
+
+        /* Move the channel to the lane which lacks the most channels */
+        dst     = lane;
+        deficit = 0;
+        for (j = 0; j < ctx->num_lanes; ++j) {
+            if ((targets[j] - counts[j]) > deficit) {
+                deficit = targets[j] - counts[j];
+                dst     = j;
+            }
+        }
+
+        if (dst == lane) {
+            continue;
+        }
+
+        ctx->req[idx] = dst;
+        --counts[lane];
+        ++counts[dst];
+        ++moved;
+    }
+
+    if (moved == 0) {
+        return;
+    }
+
+    if (ucs_log_is_enabled(UCS_LOG_LEVEL_DEBUG)) {
+        ucs_string_buffer_init(&strb);
+        for (i = 0; i < ctx->num_lanes; ++i) {
+            ucs_string_buffer_appendf(&strb, "%s%d", (i > 0) ? "," : "",
+                                      counts[i]);
+        }
+        ucs_debug("ep %p: moved %u device channels, channels per lane: %s", ep,
+                  moved, ucs_string_buffer_cstr(&strb));
+        ucs_string_buffer_cleanup(&strb);
+    }
+
+    ucp_mem_type_unpack(ep->worker,
+                        UCS_PTR_BYTE_OFFSET(ctx->dev,
+                                            ucs_offsetof(ucp_device_ep_t, req)),
+                        ctx->req, sizeof(ctx->req), ctx->mem_type, NULL);
+}
+
 static ucs_status_t ucp_device_remote_mem_list_element_pack(
         const ucp_device_mem_list_elem_t *element, ucp_rsc_index_t tl_id,
         uct_device_remote_tl_elem_t *mem_element,
@@ -663,6 +911,7 @@ static ucs_status_t ucp_device_remote_mem_list_create_handle(
     const ucp_device_mem_list_elem_t *ucp_element;
     ucp_device_remote_mem_list_t *handle;
     uct_device_remote_mem_elem_t *uct_element;
+    ucp_device_ep_t **dev_eps;
     size_t i, num_lanes;
     ucs_status_t status;
     int tl_type;
@@ -688,13 +937,17 @@ static ucs_status_t ucp_device_remote_mem_list_create_handle(
     ucp_element   = params->elements;
     uct_elem_size = sizeof(uct_device_remote_mem_elem_t) +
                     (sizeof(uct_device_remote_tl_elem_t) * num_lanes);
-    handle_size   = sizeof(*handle) + (params->num_elements * uct_elem_size);
+    handle_size   = sizeof(*handle) +
+                    (params->num_elements * (uct_elem_size + sizeof(*dev_eps)));
     handle        = ucs_calloc(1, handle_size, "ucp_device_remote_mem_list_t");
     if (handle == NULL) {
         ucs_error("failed to allocate ucp_device_remote_mem_list_t");
         return UCS_ERR_NO_MEMORY;
     }
 
+    /* The device endpoints of the elements follow the elements */
+    dev_eps     = UCS_PTR_BYTE_OFFSET(handle, sizeof(*handle) +
+                                      (params->num_elements * uct_elem_size));
     uct_element = UCS_PTR_TYPE_OFFSET(handle, *handle);
     for (i = 0; i < params->num_elements; i++) {
         if (!UCP_DEVICE_MEM_ELEMENT_IS_GAP(ucp_element)) {
@@ -718,6 +971,12 @@ static ucs_status_t ucp_device_remote_mem_list_create_handle(
                                                      release_handles);
             if (status != UCS_OK) {
                 goto out;
+            }
+
+            if (tl_type == UCP_DEVICE_TL_TYPE_LKEY) {
+                dev_eps[i] = ucp_device_ep_get(ucp_element->ep,
+                                               &tl_bitmap[tl_type], num_lanes,
+                                               mem_type, local_sys_dev);
             }
         }
         uct_element = UCS_PTR_BYTE_OFFSET(uct_element, uct_elem_size);
